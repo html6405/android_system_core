@@ -243,23 +243,42 @@ static void check_fs(const std::string& blk_device, const std::string& fs_type,
             LINFO << "Not running " << E2FSCK_BIN << " on " << realpath(blk_device)
                   << " (executable not in system image)";
         } else {
-            LINFO << "Running " << E2FSCK_BIN << " on " << realpath(blk_device);
-            if (should_force_check(*fs_stat)) {
-                ret = logwrap_fork_execvp(ARRAY_SIZE(e2fsck_forced_argv), e2fsck_forced_argv,
-                                          &status, false, LOG_KLOG | LOG_FILE, false,
-                                          FSCK_LOG_FILE);
-            } else {
-                ret = logwrap_fork_execvp(ARRAY_SIZE(e2fsck_argv), e2fsck_argv, &status, false,
-                                          LOG_KLOG | LOG_FILE, false, FSCK_LOG_FILE);
-            }
-
-            if (ret < 0) {
-                /* No need to check for error in fork, we can't really handle it now */
-                LERROR << "Failed trying to run " << E2FSCK_BIN;
+            if (*fs_stat & FS_STAT_RO_UNMOUNT_FAILED) {
+                LERROR << "Skipping e2fsck on " << target << " after failed unmount";
                 *fs_stat |= FS_STAT_FSCK_FAILED;
-            } else if (status != 0) {
-                LINFO << "e2fsck returned status 0x" << std::hex << status;
-                *fs_stat |= FS_STAT_FSCK_FS_FIXED;
+            } else {
+                auto run_e2fsck = [&](bool force) {
+                    int wait_status = 0;
+                    const char** argv = force ? e2fsck_forced_argv : e2fsck_argv;
+                    const size_t argc = force ? ARRAY_SIZE(e2fsck_forced_argv)
+                                              : ARRAY_SIZE(e2fsck_argv);
+                    int result = logwrap_fork_execvp(argc, argv, &wait_status, false,
+                                                     LOG_KLOG | LOG_FILE, false, FSCK_LOG_FILE);
+                    if (result != 0 || !WIFEXITED(wait_status)) {
+                        LERROR << "Failed trying to run " << E2FSCK_BIN << ", result " << result
+                               << ", wait status " << wait_status;
+                        return -1;
+                    }
+                    int exit_code = WEXITSTATUS(wait_status);
+                    LINFO << "e2fsck exited with code " << exit_code;
+                    return exit_code;
+                };
+                LINFO << "Running " << E2FSCK_BIN << " on " << realpath(blk_device);
+                const bool forced = should_force_check(*fs_stat);
+                constexpr int corrected = 1;
+                constexpr int reboot = 2;
+                constexpr int uncorrected = 4;
+                int exit_code = run_e2fsck(forced);
+                if (!forced && exit_code >= 0 && (exit_code & uncorrected) &&
+                    !(exit_code & ~(corrected | reboot | uncorrected))) {
+                    LERROR << "Uncorrected error remains. Running full e2fsck.";
+                    exit_code = run_e2fsck(true);
+                }
+                if (exit_code > 0 && !(exit_code & ~(corrected | reboot))) {
+                    *fs_stat |= FS_STAT_FSCK_FS_FIXED;
+                } else if (exit_code != 0) {
+                    *fs_stat |= FS_STAT_FSCK_FAILED;
+                }
             }
         }
     } else if (is_f2fs(fs_type)) {
