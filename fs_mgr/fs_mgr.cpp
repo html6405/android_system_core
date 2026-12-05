@@ -283,37 +283,44 @@ static void check_fs(const std::string& blk_device, const std::string& fs_type,
                   << " (executable not in system image)";
         } else {
             LINFO << "Running " << E2FSCK_BIN << " on " << realpath(blk_device);
-            bool forced = should_force_check(*fs_stat);
-            if (forced) {
-                ret = logwrap_fork_execvp(ARRAY_SIZE(e2fsck_forced_argv), e2fsck_forced_argv,
-                                          &status, false, LOG_KLOG | LOG_FILE, false,
-                                          FSCK_LOG_FILE);
-            } else {
-                ret = logwrap_fork_execvp(ARRAY_SIZE(e2fsck_argv), e2fsck_argv, &status, false,
-                                          LOG_KLOG | LOG_FILE, false, FSCK_LOG_FILE);
+            auto run_e2fsck = [&](bool force) {
+                int wait_status = 0;
+                const char** argv = force ? e2fsck_forced_argv : e2fsck_argv;
+                const size_t argc =
+                        force ? ARRAY_SIZE(e2fsck_forced_argv) : ARRAY_SIZE(e2fsck_argv);
+                int result = logwrap_fork_execvp(argc, argv, &wait_status, false,
+                                                 LOG_KLOG | LOG_FILE, false, FSCK_LOG_FILE);
+                if (result != 0 || !WIFEXITED(wait_status)) {
+                    LERROR << "Failed trying to run " << E2FSCK_BIN
+                           << ", result " << result << ", wait status " << wait_status;
+                    return -1;
+                }
+                int exit_code = WEXITSTATUS(wait_status);
+                LINFO << "e2fsck exited with code " << exit_code;
+                return exit_code;
+            };
+
+            if (*fs_stat & FS_STAT_RO_UNMOUNT_FAILED) {
+                LERROR << "Skipping e2fsck on " << target << " after failed unmount";
+                *fs_stat |= FS_STAT_FSCK_FAILED;
+                return;
             }
 
-            if (ret < 0) {
-                /* No need to check for error in fork, we can't really handle it now */
-                LERROR << "Failed trying to run " << E2FSCK_BIN;
+            const bool forced = should_force_check(*fs_stat);
+            constexpr int corrected = static_cast<int>(E2fsckExitCode::ERROR_CORRECTED);
+            constexpr int reboot = static_cast<int>(E2fsckExitCode::ERROR_CORRECTED_REBOOT_REQUIRED);
+            constexpr int uncorrected = static_cast<int>(E2fsckExitCode::ERROR_UNCORRECTED);
+            int exit_code = run_e2fsck(forced);
+            if (!forced && exit_code >= 0 && (exit_code & uncorrected) &&
+                !(exit_code & ~(corrected | reboot | uncorrected))) {
+                LERROR << "Uncorrected error remains. Running full e2fsck.";
+                exit_code = run_e2fsck(true);
+            }
+
+            if (exit_code > 0 && !(exit_code & ~(corrected | reboot))) {
+                *fs_stat |= FS_STAT_FSCK_FS_FIXED;
+            } else if (exit_code != 0) {
                 *fs_stat |= FS_STAT_FSCK_FAILED;
-            } else if (status != 0) {
-                LINFO << "e2fsck returned status 0x" << std::hex << status;
-                bool corrected = (status & static_cast<int>(E2fsckExitCode::ERROR_CORRECTED)) != 0;
-                bool uncorrected =
-                        (status & static_cast<int>(E2fsckExitCode::ERROR_UNCORRECTED)) != 0;
-                if (corrected && !uncorrected) {
-                    // TODO: nobody seems to be checking this bit??
-                    *fs_stat |= FS_STAT_FSCK_FS_FIXED;
-                } else if (uncorrected && !forced) {
-                    // If uncorrected error remains, re-run with full check. Turning the
-                    // FS_STAT_FSCK_FAILED bit on will make should_force_check to return true
-                    LERROR << "Uncorrected error remains. Trying harder.";
-                    *fs_stat |= FS_STAT_FSCK_FAILED;
-                    check_fs(blk_device, fs_type, target, fs_stat);
-                } else {
-                    *fs_stat |= FS_STAT_FSCK_FAILED;
-                }
             }
         }
     } else if (is_f2fs(fs_type)) {
